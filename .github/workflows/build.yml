@@ -1,0 +1,153 @@
+name: Build Samsung Galaxy J8 (j8y18lte) Kernel
+
+on:
+  workflow_dispatch:
+    inputs:
+      variant:
+        description: "KernelSU variant to build"
+        required: true
+        default: "both"
+        type: choice
+        options:
+          - both
+          - kernelsu-next
+          - kernelsu-v0.9.5
+  push:
+    branches:
+      - android_11
+      - main
+    paths-ignore:
+      - "README*"
+      - "*.md"
+
+jobs:
+  build:
+    name: Build (${{ matrix.variant }})
+    runs-on: ubuntu-22.04
+    strategy:
+      fail-fast: false
+      matrix:
+        variant:
+          - kernelsu-next
+          - kernelsu-v0.9.5
+
+    steps:
+      - name: Check variant filter
+        id: filter
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ] && [ "${{ inputs.variant }}" != "both" ] && [ "${{ inputs.variant }}" != "${{ matrix.variant }}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Checkout kernel source
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/checkout@v4
+
+      - name: Install build dependencies
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git jq \
+            libelf-dev libssl-dev python2 python3 unzip zip wget xz-utils
+
+      - name: Setup toolchains (AOSP GCC 4.9 + Proton Clang)
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          mkdir -p "$HOME/toolchains"
+          git clone --depth=1 https://github.com/LineageOS/android_prebuilts_gcc_linux-x86_aarch64_aarch64-linux-android-4.9 \
+            "$HOME/toolchains/gcc-arm64"
+          git clone --depth=1 https://github.com/kdrag0n/proton-clang \
+            "$HOME/toolchains/proton-clang"
+
+      - name: Integrate KernelSU-Next (legacy)
+        if: steps.filter.outputs.skip != 'true' && matrix.variant == 'kernelsu-next'
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/KernelSU-Next/KernelSU-Next/legacy/kernel/setup.sh" | bash -s legacy
+
+      - name: Integrate KernelSU (v0.9.5)
+        if: steps.filter.outputs.skip != 'true' && matrix.variant == 'kernelsu-v0.9.5'
+        run: |
+          curl -LSs "https://raw.githubusercontent.com/tiann/KernelSU/v0.9.5/kernel/setup.sh" | bash -s v0.9.5
+
+      - name: Build kernel (j8y18lte_defconfig)
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          export ARCH=arm64
+          export SUBARCH=arm64
+          export PATH="$HOME/toolchains/proton-clang/bin:$HOME/toolchains/gcc-arm64/bin:$PATH"
+
+          CROSS_COMPILE="$HOME/toolchains/gcc-arm64/bin/aarch64-linux-android-"
+          REAL_CC="$HOME/toolchains/proton-clang/bin/clang"
+          CLANG_TRIPLE="aarch64-linux-gnu-"
+          KERNEL_MAKE_ENV="DTC_EXT=$(pwd)/tools/dtc CONFIG_BUILD_ARM64_DT_OVERLAY=y"
+
+          mkdir -p out
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" $KERNEL_MAKE_ENV \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            samsung/j8y18lte_defconfig
+
+          # Ensure KernelSU config flags are set for the selected variant
+          ./scripts/config --file out/.config -e CONFIG_KSU
+          if [ "${{ matrix.variant }}" = "kernelsu-next" ]; then
+            ./scripts/config --file out/.config -e CONFIG_KSU_MANUAL_HOOK
+          fi
+
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" $KERNEL_MAKE_ENV \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            olddefconfig
+
+          make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" $KERNEL_MAKE_ENV \
+            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE"
+
+      - name: Download matching Manager APK
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          mkdir -p release_bundle/apk
+          if [ "${{ matrix.variant }}" = "kernelsu-next" ]; then
+            APK_URL=$(curl -s "https://api.github.com/repos/KernelSU-Next/KernelSU-Next/releases/latest" \
+              | jq -r '.assets[] | select(.name | test("^KernelSU_Next_v[0-9].*-release\\.apk$")) | .browser_download_url' \
+              | head -n1)
+            echo "Downloading KernelSU-Next APK: $APK_URL"
+            curl -L --fail -o "release_bundle/apk/$(basename "$APK_URL")" "$APK_URL"
+          else
+            APK_URL="https://github.com/tiann/KernelSU/releases/download/v0.9.5/KernelSU_v0.9.5_11872-release.apk"
+            echo "Downloading KernelSU v0.9.5 APK: $APK_URL"
+            curl -L --fail -o "release_bundle/apk/KernelSU_v0.9.5_11872-release.apk" "$APK_URL"
+          fi
+
+      - name: Package AnyKernel3 zip & raw boot images
+        if: steps.filter.outputs.skip != 'true'
+        run: |
+          mkdir -p release_bundle/boot
+          for f in Image Image.gz Image.gz-dtb dtbo.img; do
+            if [ -f "out/arch/arm64/boot/$f" ]; then
+              cp "out/arch/arm64/boot/$f" "release_bundle/boot/$f"
+            fi
+          done
+
+          git clone --depth=1 https://github.com/osm0sis/AnyKernel3 AnyKernel3
+          if [ -f "out/arch/arm64/boot/Image.gz-dtb" ]; then
+            cp "out/arch/arm64/boot/Image.gz-dtb" AnyKernel3/Image.gz-dtb
+          elif [ -f "out/arch/arm64/boot/Image" ]; then
+            cp "out/arch/arm64/boot/Image" AnyKernel3/Image
+          fi
+          if [ -f "out/arch/arm64/boot/dtbo.img" ]; then
+            cp "out/arch/arm64/boot/dtbo.img" AnyKernel3/dtbo.img
+          fi
+
+          sed -i 's/do.devicecheck=1/do.devicecheck=0/' AnyKernel3/anykernel.sh
+          sed -i 's|^BLOCK=.*|BLOCK=auto;|' AnyKernel3/anykernel.sh
+          sed -i 's/IS_SLOT_DEVICE=0;/is_slot_device=0;/' AnyKernel3/anykernel.sh || true
+
+          (cd AnyKernel3 && zip -r9 "../release_bundle/j8y18lte-${{ matrix.variant }}-AnyKernel3.zip" . -x ".git*" "README.md" "*placeholder")
+
+      - name: Upload Kernel + Manager APK Artifact
+        if: steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: j8y18lte-${{ matrix.variant }}
+          path: release_bundle/
+          retention-days: 30
