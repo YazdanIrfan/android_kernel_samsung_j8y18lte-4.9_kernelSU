@@ -52,6 +52,7 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             bc bison build-essential ccache curl flex git jq \
             libelf-dev libssl-dev python2 python3 unzip zip wget xz-utils
+          sudo ln -sf "$(which python2)" /usr/bin/python
 
       - name: Setup toolchains (AOSP GCC 4.9 + Proton Clang)
         if: steps.filter.outputs.skip != 'true'
@@ -75,6 +76,7 @@ jobs:
       - name: Build kernel (j8y18lte_defconfig)
         if: steps.filter.outputs.skip != 'true'
         run: |
+          set -o pipefail
           export ARCH=arm64
           export SUBARCH=arm64
           export PATH="$HOME/toolchains/proton-clang/bin:$HOME/toolchains/gcc-arm64/bin:$PATH"
@@ -86,7 +88,7 @@ jobs:
 
           mkdir -p out
           make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" $KERNEL_MAKE_ENV \
-            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            ARCH=arm64 PYTHON=python2 CROSS_COMPILE="$CROSS_COMPILE" CC="$REAL_CC" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
             samsung/j8y18lte_defconfig
 
           # Ensure KernelSU config flags are set for the selected variant
@@ -96,11 +98,20 @@ jobs:
           fi
 
           make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" $KERNEL_MAKE_ENV \
-            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            ARCH=arm64 PYTHON=python2 CROSS_COMPILE="$CROSS_COMPILE" CC="$REAL_CC" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
             olddefconfig
 
           make -j"$(nproc)" -C "$(pwd)" O="$(pwd)/out" $KERNEL_MAKE_ENV \
-            ARCH=arm64 CROSS_COMPILE="$CROSS_COMPILE" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE"
+            ARCH=arm64 PYTHON=python2 CROSS_COMPILE="$CROSS_COMPILE" CC="$REAL_CC" REAL_CC="$REAL_CC" CLANG_TRIPLE="$CLANG_TRIPLE" \
+            2>&1 | tee out/build.log
+
+      - name: Upload build log on failure
+        if: failure() && steps.filter.outputs.skip != 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log-${{ matrix.variant }}
+          path: out/build.log
+          if-no-files-found: ignore
 
       - name: Download matching Manager APK
         if: steps.filter.outputs.skip != 'true'
